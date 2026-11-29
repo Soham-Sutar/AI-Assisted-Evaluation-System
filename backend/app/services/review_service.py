@@ -112,12 +112,9 @@ def resolve_case(
     if marks < 0.0 or marks > max_marks:
         raise ReviewValidationError(f"Reviewer marks must be between 0.0 and {max_marks}")
 
-    if not (comments or "").strip():
-        raise ReviewValidationError("Reviewer comments are required to resolve a review case")
-
     case.reviewer_id = case.reviewer_id or actor.id
     case.reviewer_marks = marks
-    case.reviewer_comments = comments.strip()
+    case.reviewer_comments = (comments or "").strip() or None
     case.status = ReviewStatus.RESOLVED
     case.resolved_at = datetime.now(timezone.utc)
 

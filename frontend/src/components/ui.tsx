@@ -45,9 +45,9 @@ export const Spinner = ({ label = "Loading…" }: { label?: string }) => <div ro
 export const ErrorBox = ({ error }: { error: unknown }) => <div role="alert" className="flex items-start gap-2 rounded-md border border-red-200 bg-red-50 p-3 text-sm text-red-700"><AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />{(error as Error)?.message || "Something went wrong"}</div>;
 export const Empty = ({ title, hint }: { title: string; hint?: string }) => <div className="flex flex-col items-center gap-1 py-10 text-center text-slate-500"><Inbox className="h-8 w-8" /><p className="font-medium">{title}</p>{hint && <p className="text-sm">{hint}</p>}</div>;
 
-export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+export function Modal({ title, onClose, children, maxWidth = "max-w-lg" }: { title: string; onClose: () => void; children: ReactNode; maxWidth?: string }) {
   return <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-label={title}>
-    <div className="max-h-[90vh] w-full max-w-lg overflow-auto rounded-lg bg-white p-5 shadow-xl">
+    <div className={`max-h-[92vh] w-full ${maxWidth} overflow-auto rounded-lg bg-white p-5 shadow-xl`}>
       <div className="mb-3 flex items-center justify-between"><h3 className="text-lg font-semibold">{title}</h3><button aria-label="Close" onClick={onClose}><X className="h-5 w-5" /></button></div>{children}</div></div>;
 }
 

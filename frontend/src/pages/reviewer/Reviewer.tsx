@@ -44,20 +44,64 @@ export function ReviewDetail({ base }: { base: "/reviewer" | "/admin" }) {
   const qc = useQueryClient();
   const nav = useNavigate();
   const q = useQuery({ queryKey: ["review", reviewId], queryFn: () => api<any>(`/api/reviews/${reviewId}`) });
+  const qList = useQuery({ queryKey: ["reviews", "nav-list"], queryFn: () => api<any[]>("/api/reviews") });
   const [marks, setMarks] = useState("");
   const [comments, setComments] = useState("");
   const [err, setErr] = useState<string | null>(null);
-  const done = () => { qc.invalidateQueries({ queryKey: ["review", reviewId] }); qc.invalidateQueries({ queryKey: ["reviews"] }); };
-  const resolve = useMutation({ mutationFn: () => api(`/api/reviews/${reviewId}/resolve`, { body: { reviewer_marks: Number(marks), reviewer_comments: comments } }), onSuccess: () => { done(); nav(`${base}/reviews`); } });
+
+  const list = qList.data || [];
+  const currentIndex = list.findIndex((x: any) => x.id === reviewId);
+  const prevCase = currentIndex > 0 ? list[currentIndex - 1] : null;
+  const nextCase = currentIndex >= 0 && currentIndex < list.length - 1 ? list[currentIndex + 1] : null;
+  const nextPending = list.find((x: any, idx: number) => idx > currentIndex && x.status !== "RESOLVED") ||
+                      list.find((x: any) => x.status !== "RESOLVED" && x.id !== reviewId);
+
+  const done = () => {
+    qc.invalidateQueries({ queryKey: ["review", reviewId] });
+    qc.invalidateQueries({ queryKey: ["reviews"] });
+  };
+
+  const resolve = useMutation({
+    mutationFn: (v: { reviewer_marks: number; reviewer_comments: string | null; goNext: boolean }) =>
+      api(`/api/reviews/${reviewId}/resolve`, { body: { reviewer_marks: v.reviewer_marks, reviewer_comments: v.reviewer_comments } }),
+    onSuccess: (_, variables) => {
+      done();
+      if (variables?.goNext && nextPending) {
+        nav(`${base}/review/${nextPending.id}`);
+      } else {
+        nav(`${base}/reviews`);
+      }
+    }
+  });
+
   const escalate = useMutation({ mutationFn: () => api(`/api/reviews/${reviewId}/escalate`, { body: { comments } }), onSuccess: done });
   const c = q.data;
+
   if (q.isLoading) return <Spinner />;
   if (q.error) return <ErrorBox error={q.error} />;
+
   const resolved = c.status === "RESOLVED";
-  const submit = () => { const e = validateMarks(marks, c.max_marks, true) || (!comments.trim() ? "A review comment is required" : null); setErr(e); if (!e) resolve.mutate(); };
+  const submit = (goNext: boolean) => {
+    const e = validateMarks(marks, c.max_marks, true);
+    setErr(e);
+    if (!e) resolve.mutate({ reviewer_marks: Number(marks), reviewer_comments: comments.trim() || null, goNext });
+  };
   const ai = c.ai_evaluation;
+
   return <div>
-    <PageTitle title={`Review · ${c.register_number} · Q${c.question_number}`} sub={`${c.examination_name} · max ${c.max_marks} marks`} actions={<><Badge>{c.priority}</Badge><Badge>{c.status}</Badge><Link to={`${base}/reviews`}><Button variant="secondary">← Queue</Button></Link></>} />
+    <PageTitle
+      title={`Review · ${c.register_number} · Q${c.question_number}`}
+      sub={`${c.examination_name} · max ${c.max_marks} marks`}
+      actions={
+        <>
+          <Badge>{c.priority}</Badge>
+          <Badge tone={c.status === "RESOLVED" ? "green" : c.status === "OPEN" ? "red" : "yellow"}>{c.status}</Badge>
+          <Link to={`${base}/reviews`}><Button variant="secondary">← Queue</Button></Link>
+          {prevCase && <Button variant="secondary" onClick={() => nav(`${base}/review/${prevCase.id}`)}>← Prev</Button>}
+          {nextCase && <Button variant="secondary" onClick={() => nav(`${base}/review/${nextCase.id}`)}>Next →</Button>}
+        </>
+      }
+    />
     {c.note && <p className="mb-4 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{c.note}</p>}
     <div className="grid gap-5 lg:grid-cols-5">
       <Card className="lg:col-span-3" title="Original answer"><ImageViewer src={`/api/answers/${c.answer_id}/image`} /></Card>
@@ -74,11 +118,42 @@ export function ReviewDetail({ base }: { base: "/reviewer" | "/admin" }) {
           {c.rubric?.points?.map((p: any, i: number) => <p key={i} className="flex justify-between border-t pt-1 text-sm"><span>{p.description}</span><b>{p.marks}</b></p>)}</Card>
         <Card title={<span>OCR text <Badge>{c.ocr_status}</Badge></span>}><p className="whitespace-pre-wrap text-sm text-slate-700">{c.extracted_text || "(no text extracted)"}</p></Card>
         <Card title="Review decision">
-          {resolved ? <p className="text-sm">Resolved with <b>{c.reviewer_marks}</b> marks by {c.reviewer_name}. {c.reviewer_comments}</p> : <div className="space-y-3">
-            <Field label={`Review marks (0 – ${c.max_marks})`} error={err || undefined}><Input type="number" step="0.5" aria-label="Review marks" value={marks} onChange={(e) => { setMarks(e.target.value); setErr(null); }} /></Field>
-            <Field label="Comments (required)"><Textarea rows={3} value={comments} onChange={(e) => setComments(e.target.value)} /></Field>
+          {resolved ? (
+            <div className="space-y-3">
+              <p className="text-sm">Resolved with <b>{c.reviewer_marks}</b> marks by {c.reviewer_name}. {c.reviewer_comments || ""}</p>
+              <div className="flex gap-2 border-t pt-3">
+                {nextPending ? (
+                  <Button onClick={() => nav(`${base}/review/${nextPending.id}`)}>
+                    Next unresolved answer ({nextPending.register_number} · Q{nextPending.question_number}) →
+                  </Button>
+                ) : (
+                  <Link to={`${base}/reviews`}><Button variant="secondary">Back to Queue</Button></Link>
+                )}
+              </div>
+            </div>
+          ) : <div className="space-y-3">
+            <Field label={`Review marks (0 – ${c.max_marks})`} error={err || undefined}>
+              <Input type="number" step="0.5" aria-label="Review marks" value={marks} onChange={(e) => { setMarks(e.target.value); setErr(null); }} />
+            </Field>
+            <Field label="Comments (optional)">
+              <Textarea rows={3} placeholder="Add comments or justification (optional)" value={comments} onChange={(e) => setComments(e.target.value)} />
+            </Field>
             {(resolve.error || escalate.error) && <ErrorBox error={resolve.error || escalate.error} />}
-            <div className="flex gap-2"><Button onClick={submit} disabled={resolve.isPending}>Resolve with this score</Button><Button variant="secondary" onClick={() => escalate.mutate()} disabled={escalate.isPending}>Escalate</Button></div>
-            <p className="text-xs text-slate-500">The reviewer score replaces the faculty score for this answer. The AI score is never used as the final mark.</p></div>}</Card>
-      </div></div></div>;
+            <div className="flex flex-wrap gap-2">
+              <Button onClick={() => submit(true)} disabled={resolve.isPending}>
+                {nextPending ? "Resolve & Next answer →" : "Resolve with this score"}
+              </Button>
+              <Button variant="secondary" onClick={() => submit(false)} disabled={resolve.isPending}>
+                Resolve & stay
+              </Button>
+              <Button variant="ghost" onClick={() => escalate.mutate()} disabled={escalate.isPending}>
+                Escalate
+              </Button>
+            </div>
+            <p className="text-xs text-slate-500">The reviewer score replaces the faculty score for this answer. The AI score is never used as the final mark.</p>
+          </div>}
+        </Card>
+      </div>
+    </div>
+  </div>;
 }

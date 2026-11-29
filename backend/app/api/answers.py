@@ -1,4 +1,5 @@
 import os
+import uuid
 import logging
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel
@@ -12,11 +13,12 @@ from app.api.deps import require_roles, get_current_active_user
 from app.models.user import User, UserRole
 from app.models.answer import Answer, SegmentationStatus
 from app.models.answer_sheet import AnswerSheet, ProcessingStatus
+from app.models.answer_page import AnswerPage
 from app.models.question import Question
 from app.models.evaluation import Evaluation
 from app.models.ai_evaluation import AIEvaluation, AIEvaluationStatus
 from app.schemas.answer import AnswerRead, AnswerCorrectionUpdate
-from app.services.storage import verify_safe_path
+from app.services.storage import verify_safe_path, get_answer_sheet_dirs
 
 logger = logging.getLogger("evalai.api.answers")
 
@@ -224,6 +226,58 @@ def update_answer_segmentation(
     ans = db.get(Answer, answer_id)
     if not ans:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Answer '{answer_id}' not found")
+
+    if payload.regions and len(payload.regions) > 0:
+        reg = payload.regions[0]
+        page_num = reg.get("page_number", 1)
+        y_start = int(reg.get("y_start", 0))
+        y_end = int(reg.get("y_end", 0))
+        x_start = int(reg.get("x_start", 0)) if reg.get("x_start") is not None else None
+        x_end = int(reg.get("x_end", 0)) if reg.get("x_end") is not None else None
+
+        sheet = ans.answer_sheet
+        if sheet:
+            stmt = select(AnswerPage).where(
+                AnswerPage.answer_sheet_id == sheet.id,
+                AnswerPage.page_number == page_num,
+            )
+            page = db.scalars(stmt).first()
+            if page:
+                ans.answer_page_id = page.id
+                src_path = page.processed_image_path or page.image_path
+                if src_path:
+                    try:
+                        safe_src = verify_safe_path(src_path)
+                        if safe_src.is_file():
+                            import cv2
+                            img = cv2.imread(str(safe_src))
+                            if img is not None:
+                                h, w = img.shape[:2]
+                                y0 = max(0, min(y_start, h - 1))
+                                y1 = max(y0 + 10, min(y_end, h))
+                                x0 = max(0, min(x_start, w - 1)) if x_start is not None else 0
+                                x1 = max(x0 + 10, min(x_end, w)) if x_end is not None else w
+
+                                cropped = img[y0:y1, x0:x1]
+                                dirs = get_answer_sheet_dirs(sheet.id)
+                                q_num = ans.question.question_number if ans.question else "X"
+                                crop_filename = f"q{q_num}_{uuid.uuid4().hex[:8]}.png"
+                                crop_path = str((dirs["crops"] / crop_filename).resolve())
+                                cv2.imwrite(crop_path, cropped)
+                                ans.crop_image_path = crop_path
+                                ans.segmentation_confidence = 1.0
+
+                                # Extract OCR text on the cropped area
+                                try:
+                                    from app.cv.ocr import extract_text_and_boxes
+                                    txt, _, conf = extract_text_and_boxes(cropped)
+                                    if txt:
+                                        ans.ocr_text = txt
+                                        ans.ocr_confidence = conf
+                                except Exception as e:
+                                    logger.warning(f"Manual crop OCR error: {e}")
+                    except Exception as e:
+                        logger.error(f"Manual crop processing error: {e}")
 
     ans.status = SegmentationStatus.CORRECTED
     db.commit()

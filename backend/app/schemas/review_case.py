@@ -10,7 +10,7 @@ class ReviewAssignRequest(BaseModel):
 
 class ReviewResolveRequest(BaseModel):
     reviewer_marks: float = Field(..., ge=0.0, description="Marks awarded by the reviewer")
-    reviewer_comments: str = Field(..., min_length=1, description="Required explanation for the review decision")
+    reviewer_comments: Optional[str] = Field(default=None, description="Optional explanation for the review decision")
 
 
 class ReviewEscalateRequest(BaseModel):

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api } from "../../lib/api";
+import { api, useAuthImage } from "../../lib/api";
 import { Badge, Button, Card, Confirm, Empty, ErrorBox, Field, Input, Modal, PageTitle, Select, Spinner, Stat, Table, Td } from "../../components/ui";
 import { ImageViewer } from "../../components/ImageViewer";
 import { ExamPicker } from "./shared";
+import { Check, ChevronDown, ChevronUp, Maximize2, Minimize2, Minus, Plus, RotateCcw, X, ZoomIn, ZoomOut } from "lucide-react";
 
 function detectStudentFromFilename(filename: string, students: any[] = []) {
   if (!students || !students.length) return null;
@@ -502,17 +503,656 @@ export function Segmentation() {
 }
 
 function ManualModal({ answer, sheet, onClose, onDone }: { answer: any; sheet: any; onClose: () => void; onDone: () => void }) {
-  const [pageNo, setPageNo] = useState(1);
-  const [y0, setY0] = useState("0");
-  const [y1, setY1] = useState("400");
-  const pg = sheet.pages.find((p: any) => p.page_number === pageNo);
-  const m = useMutation({ mutationFn: () => api(`/api/answers/${answer.id}/segmentation`, { method: "PUT", body: { regions: [{ page_number: pageNo, y_start: Number(y0), y_end: Number(y1) }] } }), onSuccess: onDone });
-  return <Modal title={`Manual crop – Q${answer.question_number}`} onClose={onClose}>
-    <p className="mb-3 text-xs text-slate-500">Enter vertical boundaries in processed-page pixels (page height {pg?.height}). Use the debug view to read marker positions. The crop is re-OCR’d and must be approved afterwards.</p>
-    <div className="grid grid-cols-3 gap-3"><Field label="Page"><Select value={pageNo} onChange={(e) => setPageNo(Number(e.target.value))}>{sheet.pages.map((p: any) => <option key={p.id} value={p.page_number}>{p.page_number}</option>)}</Select></Field>
-      <Field label="Top (y)"><Input type="number" value={y0} onChange={(e) => setY0(e.target.value)} /></Field><Field label="Bottom (y)"><Input type="number" value={y1} onChange={(e) => setY1(e.target.value)} /></Field></div>
-    {m.error && <div className="mt-3"><ErrorBox error={m.error} /></div>}
-    <div className="mt-4 flex justify-end gap-2"><Button variant="secondary" onClick={onClose}>Cancel</Button><Button disabled={m.isPending} onClick={() => m.mutate()}>Apply crop</Button></div></Modal>;
+  // Find initial page if this answer was already mapped to a specific page
+  const matchingPage = answer.answer_page_id
+    ? sheet.pages.find((p: any) => p.id === answer.answer_page_id)
+    : null;
+  const [pageNo, setPageNo] = useState(matchingPage?.page_number || 1);
+  const pg = sheet.pages.find((p: any) => p.page_number === pageNo) || sheet.pages[0];
+
+  const containerRef = useRef<HTMLDivElement>(null);
+  const imgRef = useRef<HTMLImageElement>(null);
+  const previewCanvasRef = useRef<HTMLCanvasElement>(null);
+
+  // Authenticated image loading using JWT
+  const [variant, setVariant] = useState<"processed" | "original">("processed");
+  const imagePath = pg ? `/api/answer-pages/${pg.id}/image?variant=${variant}` : null;
+  const { url: imageUrl, error: imageError } = useAuthImage(imagePath);
+
+  // View state
+  const [fullscreen, setFullscreen] = useState(true);
+  const [zoomMode, setZoomMode] = useState<"fit-width" | "fit-screen" | "custom">("fit-width");
+  const [zoomLevel, setZoomLevel] = useState(100);
+
+  // Crop frame state as percentages (0 to 100)
+  const qNum = answer.question_number || 1;
+  const defaultY = Math.min(72, Math.max(5, (qNum - 1) * 22 + 6));
+  const [crop, setCrop] = useState<{ x: number; y: number; w: number; h: number }>({
+    x: 4,
+    y: defaultY,
+    w: 92,
+    h: 25,
+  });
+
+  const [dragState, setDragState] = useState<{
+    mode: "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "w" | "e" | "draw";
+    startX: number;
+    startY: number;
+    initialCrop: { x: number; y: number; w: number; h: number };
+  } | null>(null);
+
+  // Close on Escape key
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
+
+  // Update live preview canvas whenever crop, page, or variant changes
+  const updatePreview = () => {
+    if (!imgRef.current || !previewCanvasRef.current) return;
+    const canvas = previewCanvasRef.current;
+    const img = imgRef.current;
+    if (!img.complete || img.naturalWidth === 0 || img.naturalHeight === 0) return;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const sx = (crop.x / 100) * img.naturalWidth;
+    const sy = (crop.y / 100) * img.naturalHeight;
+    const sw = Math.max(1, (crop.w / 100) * img.naturalWidth);
+    const sh = Math.max(1, (crop.h / 100) * img.naturalHeight);
+
+    const parentW = canvas.parentElement?.clientWidth || 280;
+    const targetW = Math.max(200, parentW);
+    const targetH = Math.max(70, Math.min(260, Math.round(targetW * (sh / sw))));
+
+    canvas.width = targetW;
+    canvas.height = targetH;
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    try {
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    } catch {
+      // Ignored if tainted
+    }
+  };
+
+  useEffect(() => {
+    updatePreview();
+  }, [crop, pageNo, variant, imageUrl]);
+
+  const startDrag = (e: React.MouseEvent, mode: "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "w" | "e" | "draw") => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    const mouseX = ((e.clientX - rect.left) / rect.width) * 100;
+    const mouseY = ((e.clientY - rect.top) / rect.height) * 100;
+
+    if (mode === "draw") {
+      const initial = { x: Math.max(0, Math.min(98, mouseX)), y: Math.max(0, Math.min(98, mouseY)), w: 2, h: 2 };
+      setCrop(initial);
+      setDragState({ mode: "draw", startX: mouseX, startY: mouseY, initialCrop: initial });
+    } else {
+      setDragState({ mode, startX: mouseX, startY: mouseY, initialCrop: { ...crop } });
+    }
+  };
+
+  useEffect(() => {
+    if (!dragState) return;
+
+    const onMouseMove = (e: MouseEvent) => {
+      if (!containerRef.current || !dragState) return;
+      const rect = containerRef.current.getBoundingClientRect();
+      const currentX = Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
+      const currentY = Math.max(0, Math.min(100, ((e.clientY - rect.top) / rect.height) * 100));
+      const dx = currentX - dragState.startX;
+      const dy = currentY - dragState.startY;
+      const init = dragState.initialCrop;
+
+      setCrop(() => {
+        let x = init.x;
+        let y = init.y;
+        let w = init.w;
+        let h = init.h;
+
+        if (dragState.mode === "draw") {
+          x = Math.min(dragState.startX, currentX);
+          y = Math.min(dragState.startY, currentY);
+          w = Math.max(3, Math.abs(currentX - dragState.startX));
+          h = Math.max(3, Math.abs(currentY - dragState.startY));
+        } else if (dragState.mode === "move") {
+          x = Math.max(0, Math.min(100 - init.w, init.x + dx));
+          y = Math.max(0, Math.min(100 - init.h, init.y + dy));
+        } else {
+          // Resizing handles
+          if (dragState.mode.includes("s")) {
+            h = Math.max(3, Math.min(100 - init.y, init.h + dy));
+          }
+          if (dragState.mode.includes("n")) {
+            const nextY = Math.max(0, Math.min(init.y + init.h - 3, init.y + dy));
+            h = init.h + (init.y - nextY);
+            y = nextY;
+          }
+          if (dragState.mode.includes("e")) {
+            w = Math.max(3, Math.min(100 - init.x, init.w + dx));
+          }
+          if (dragState.mode.includes("w")) {
+            const nextX = Math.max(0, Math.min(init.x + init.w - 3, init.x + dx));
+            w = init.w + (init.x - nextX);
+            x = nextX;
+          }
+        }
+        return {
+          x: Math.round(x * 10) / 10,
+          y: Math.round(y * 10) / 10,
+          w: Math.round(w * 10) / 10,
+          h: Math.round(h * 10) / 10,
+        };
+      });
+    };
+
+    const onMouseUp = () => setDragState(null);
+
+    window.addEventListener("mousemove", onMouseMove);
+    window.addEventListener("mouseup", onMouseUp);
+    return () => {
+      window.removeEventListener("mousemove", onMouseMove);
+      window.removeEventListener("mouseup", onMouseUp);
+    };
+  }, [dragState]);
+
+  // Convert percentages to pixel boundaries based on original image
+  const naturalH = imgRef.current?.naturalHeight || pg?.height || 1400;
+  const naturalW = imgRef.current?.naturalWidth || pg?.width || 1000;
+  const pixelY0 = Math.round((crop.y / 100) * naturalH);
+  const pixelY1 = Math.round(((crop.y + crop.h) / 100) * naturalH);
+  const pixelX0 = Math.round((crop.x / 100) * naturalW);
+  const pixelX1 = Math.round(((crop.x + crop.w) / 100) * naturalW);
+
+  const m = useMutation({
+    mutationFn: () =>
+      api(`/api/answers/${answer.id}/segmentation`, {
+        method: "PUT",
+        body: {
+          regions: [
+            {
+              page_number: pageNo,
+              y_start: pixelY0,
+              y_end: pixelY1,
+              x_start: pixelX0,
+              x_end: pixelX1,
+            },
+          ],
+        },
+      }),
+    onSuccess: onDone,
+  });
+
+  const applyPreset = (preset: "full" | "top13" | "mid13" | "bot13" | "topHalf" | "botHalf") => {
+    if (preset === "full") {
+      setCrop((c) => ({ ...c, x: 2, w: 96 }));
+    } else if (preset === "top13") {
+      setCrop({ x: 2, y: 5, w: 96, h: 28 });
+    } else if (preset === "mid13") {
+      setCrop({ x: 2, y: 35, w: 96, h: 28 });
+    } else if (preset === "bot13") {
+      setCrop({ x: 2, y: 65, w: 96, h: 28 });
+    } else if (preset === "topHalf") {
+      setCrop({ x: 2, y: 5, w: 96, h: 44 });
+    } else if (preset === "botHalf") {
+      setCrop({ x: 2, y: 50, w: 96, h: 44 });
+    }
+  };
+
+  const nudge = (type: "up" | "down" | "expand" | "shrink") => {
+    setCrop((prev) => {
+      let { x, y, w, h } = prev;
+      if (type === "up") y = Math.max(0, y - 3);
+      if (type === "down") y = Math.min(100 - h, y + 3);
+      if (type === "expand") {
+        const dh = 4;
+        y = Math.max(0, y - dh / 2);
+        h = Math.min(100 - y, h + dh);
+      }
+      if (type === "shrink") {
+        const dh = 4;
+        h = Math.max(4, h - dh);
+        y = Math.min(100 - h, y + dh / 2);
+      }
+      return {
+        x: Math.round(x * 10) / 10,
+        y: Math.round(y * 10) / 10,
+        w: Math.round(w * 10) / 10,
+        h: Math.round(h * 10) / 10,
+      };
+    });
+  };
+
+  const zoomIn = () => {
+    setZoomMode("custom");
+    setZoomLevel((z) => Math.min(250, z + 20));
+  };
+
+  const zoomOut = () => {
+    setZoomMode("custom");
+    setZoomLevel((z) => Math.max(40, z - 20));
+  };
+
+  const getImageStyle = () => {
+    if (zoomMode === "fit-screen") {
+      return {
+        maxHeight: "calc(100vh - 120px)",
+        maxWidth: "calc(100vw - 380px)",
+        width: "auto",
+        height: "auto",
+        display: "block",
+      };
+    }
+    if (zoomMode === "fit-width") {
+      return {
+        width: "min(1150px, calc(100vw - 380px))",
+        minWidth: "650px",
+        height: "auto",
+        display: "block",
+      };
+    }
+    return {
+      width: `${Math.round(950 * (zoomLevel / 100))}px`,
+      maxWidth: "none",
+      height: "auto",
+      display: "block",
+    };
+  };
+
+  return (
+    <div
+      className={
+        fullscreen
+          ? "fixed inset-0 z-50 flex flex-col bg-slate-900 text-slate-100 animate-in fade-in duration-150"
+          : "fixed inset-4 md:inset-8 z-50 flex flex-col bg-slate-900 text-slate-100 rounded-xl shadow-2xl border border-slate-700 overflow-hidden animate-in fade-in duration-150"
+      }
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Visual Crop - Question ${answer.question_number}`}
+    >
+      {/* Top Studio Toolbar */}
+      <header className="flex h-14 shrink-0 flex-wrap items-center justify-between border-b border-slate-700 bg-slate-800 px-4 gap-2">
+        {/* Left: Info & Page Navigation */}
+        <div className="flex items-center gap-3">
+          <div className="flex items-center gap-2">
+            <span className="flex h-7 items-center rounded-md bg-emerald-600 px-2.5 text-xs font-bold text-white shadow-sm">
+              Q{answer.question_number}
+            </span>
+            <span className="font-semibold text-slate-200 text-sm hidden sm:inline">
+              Visual Question Crop
+            </span>
+          </div>
+
+          {sheet.pages.length > 1 && (
+            <div className="flex items-center gap-1 border-l border-slate-700 pl-3">
+              <span className="text-xs text-slate-400">Page:</span>
+              {sheet.pages.map((p: any) => (
+                <button
+                  key={p.id}
+                  onClick={() => setPageNo(p.page_number)}
+                  className={`h-7 px-2.5 text-xs font-medium rounded transition ${
+                    p.page_number === pageNo
+                      ? "bg-emerald-500 text-white font-bold"
+                      : "bg-slate-800 text-slate-300 hover:bg-slate-700"
+                  }`}
+                >
+                  P{p.page_number}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* Variant Selector */}
+          <div className="hidden md:flex items-center gap-1 border-l border-slate-700 pl-3 text-xs">
+            <button
+              onClick={() => setVariant("processed")}
+              className={`h-7 px-2.5 rounded font-medium transition ${
+                variant === "processed"
+                  ? "bg-slate-700 text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Processed
+            </button>
+            <button
+              onClick={() => setVariant("original")}
+              className={`h-7 px-2.5 rounded font-medium transition ${
+                variant === "original"
+                  ? "bg-slate-700 text-white"
+                  : "text-slate-400 hover:text-slate-200"
+              }`}
+            >
+              Original
+            </button>
+          </div>
+        </div>
+
+        {/* Center: View & Zoom Controls */}
+        <div className="flex items-center gap-1.5 bg-slate-800/80 rounded-lg p-1 border border-slate-700 text-xs">
+          <button
+            onClick={() => setZoomMode("fit-width")}
+            title="Fit image to comfortable readable width (scrolling vertically)"
+            className={`h-7 px-2.5 rounded font-medium transition ${
+              zoomMode === "fit-width"
+                ? "bg-emerald-600 text-white shadow"
+                : "text-slate-300 hover:bg-slate-700"
+            }`}
+          >
+            Fit Width (Readable)
+          </button>
+          <button
+            onClick={() => setZoomMode("fit-screen")}
+            title="Fit entire page in view without scrolling"
+            className={`h-7 px-2.5 rounded font-medium transition ${
+              zoomMode === "fit-screen"
+                ? "bg-emerald-600 text-white shadow"
+                : "text-slate-300 hover:bg-slate-700"
+            }`}
+          >
+            Fit Screen
+          </button>
+          <div className="h-4 w-px bg-slate-700 mx-1" />
+          <button
+            onClick={zoomOut}
+            title="Zoom out"
+            className="h-7 w-7 flex items-center justify-center rounded text-slate-300 hover:bg-slate-700"
+          >
+            <Minus className="h-3.5 w-3.5" />
+          </button>
+          <span className="w-12 text-center text-[11px] font-mono text-slate-300">
+            {zoomMode === "custom" ? `${zoomLevel}%` : zoomMode === "fit-width" ? "Auto" : "Fit"}
+          </span>
+          <button
+            onClick={zoomIn}
+            title="Zoom in"
+            className="h-7 w-7 flex items-center justify-center rounded text-slate-300 hover:bg-slate-700"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {/* Right: Quick Actions & Close */}
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setFullscreen((f) => !f)}
+            title={fullscreen ? "Restore windowed view" : "Maximize to full screen"}
+            className="h-8 w-8 flex items-center justify-center rounded-md bg-slate-800 text-slate-300 hover:bg-slate-700 hover:text-white transition border border-slate-700"
+          >
+            {fullscreen ? <Minimize2 className="h-4 w-4" /> : <Maximize2 className="h-4 w-4" />}
+          </button>
+          <button
+            onClick={onClose}
+            title="Close (Esc)"
+            className="h-8 w-8 flex items-center justify-center rounded-md bg-slate-800 text-slate-400 hover:bg-red-900/60 hover:text-red-300 transition border border-slate-700"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* Main Studio Body: Canvas + Right Side Panel */}
+      <div className="flex flex-1 overflow-hidden min-h-0 bg-slate-950">
+        {/* Document Canvas Workspace */}
+        <div className="flex-1 overflow-auto p-4 md:p-8 flex justify-center items-start select-none relative">
+          {!imageUrl && !imageError && (
+            <div className="flex h-[520px] w-[800px] flex-col items-center justify-center rounded-xl border border-slate-800 bg-slate-900/80 text-slate-400 shadow-xl">
+              <Spinner label={`Loading Page ${pageNo} (${variant}) with authentication…`} />
+            </div>
+          )}
+
+          {imageError && (
+            <div className="flex h-[320px] w-[600px] flex-col items-center justify-center rounded-xl border border-red-800/60 bg-slate-900/90 p-6 text-center shadow-xl">
+              <p className="text-sm font-semibold text-red-400">Unable to load page image</p>
+              <p className="mt-1 text-xs text-slate-400">{imageError}</p>
+            </div>
+          )}
+
+          {imageUrl && (
+            <div
+              ref={containerRef}
+              onMouseDown={(e) => startDrag(e, "draw")}
+              className="relative inline-block cursor-crosshair overflow-hidden rounded-md shadow-2xl bg-white"
+              style={{ touchAction: "none" }}
+            >
+              <img
+                ref={imgRef}
+                src={imageUrl}
+                alt={`Page ${pageNo}`}
+                onLoad={updatePreview}
+                style={getImageStyle()}
+                className="pointer-events-none block select-none"
+                draggable={false}
+              />
+
+            {/* Interactive Crop Frame Overlay */}
+            <div
+              onMouseDown={(e) => startDrag(e, "move")}
+              className="absolute cursor-move border-2 border-emerald-400 bg-emerald-400/10 shadow-[0_0_0_9999px_rgba(0,0,0,0.65)] transition-shadow"
+              style={{
+                top: `${crop.y}%`,
+                left: `${crop.x}%`,
+                width: `${crop.w}%`,
+                height: `${crop.h}%`,
+              }}
+            >
+              {/* Rule of thirds grid lines */}
+              <div className="pointer-events-none absolute inset-0 grid grid-cols-3 grid-rows-3">
+                <div className="border-r border-b border-emerald-300/30"></div>
+                <div className="border-r border-b border-emerald-300/30"></div>
+                <div className="border-b border-emerald-300/30"></div>
+                <div className="border-r border-b border-emerald-300/30"></div>
+                <div className="border-r border-b border-emerald-300/30"></div>
+                <div className="border-b border-emerald-300/30"></div>
+                <div className="border-r border-b border-emerald-300/30"></div>
+                <div className="border-r border-b border-emerald-300/30"></div>
+                <div></div>
+              </div>
+
+              {/* Title Badge on top of frame */}
+              <div className="pointer-events-none absolute -top-7 left-0 flex items-center gap-1.5 rounded-md bg-emerald-600 px-2 py-0.5 text-xs font-bold text-white shadow-lg">
+                <span>Q{answer.question_number} Frame</span>
+                <span className="font-normal opacity-90">({pixelY1 - pixelY0}px)</span>
+              </div>
+
+              {/* Corner Handles */}
+              <div
+                onMouseDown={(e) => startDrag(e, "nw")}
+                title="Resize top-left"
+                className="absolute -top-2 -left-2 h-4 w-4 cursor-nwse-resize rounded-full border-2 border-emerald-600 bg-white shadow-lg transition-transform hover:scale-125"
+              />
+              <div
+                onMouseDown={(e) => startDrag(e, "ne")}
+                title="Resize top-right"
+                className="absolute -top-2 -right-2 h-4 w-4 cursor-nesw-resize rounded-full border-2 border-emerald-600 bg-white shadow-lg transition-transform hover:scale-125"
+              />
+              <div
+                onMouseDown={(e) => startDrag(e, "sw")}
+                title="Resize bottom-left"
+                className="absolute -bottom-2 -left-2 h-4 w-4 cursor-nesw-resize rounded-full border-2 border-emerald-600 bg-white shadow-lg transition-transform hover:scale-125"
+              />
+              <div
+                onMouseDown={(e) => startDrag(e, "se")}
+                title="Resize bottom-right"
+                className="absolute -bottom-2 -right-2 h-4 w-4 cursor-nwse-resize rounded-full border-2 border-emerald-600 bg-white shadow-lg transition-transform hover:scale-125"
+              />
+
+              {/* Edge Handles */}
+              <div
+                onMouseDown={(e) => startDrag(e, "n")}
+                title="Resize top"
+                className="absolute -top-1.5 left-1/2 h-3 w-12 -translate-x-1/2 cursor-ns-resize rounded-full border border-emerald-600 bg-emerald-400 shadow-md transition-transform hover:scale-110"
+              />
+              <div
+                onMouseDown={(e) => startDrag(e, "s")}
+                title="Resize bottom"
+                className="absolute -bottom-1.5 left-1/2 h-3 w-12 -translate-x-1/2 cursor-ns-resize rounded-full border border-emerald-600 bg-emerald-400 shadow-md transition-transform hover:scale-110"
+              />
+              <div
+                onMouseDown={(e) => startDrag(e, "w")}
+                title="Resize left"
+                className="absolute top-1/2 -left-1.5 h-12 w-3 -translate-y-1/2 cursor-ew-resize rounded-full border border-emerald-600 bg-emerald-400 shadow-md transition-transform hover:scale-110"
+              />
+              <div
+                onMouseDown={(e) => startDrag(e, "e")}
+                title="Resize right"
+                className="absolute top-1/2 -right-1.5 h-12 w-3 -translate-y-1/2 cursor-ew-resize rounded-full border border-emerald-600 bg-emerald-400 shadow-md transition-transform hover:scale-110"
+              />
+            </div>
+          </div>
+          )}
+        </div>
+
+        {/* Right Side Control & Preview Panel */}
+        <aside className="w-80 shrink-0 border-l border-slate-700 bg-slate-900 flex flex-col justify-between overflow-y-auto p-4 gap-4">
+          <div className="space-y-4">
+            {/* Live Snippet Preview */}
+            <div className="rounded-lg border border-slate-700 bg-slate-950 p-3 shadow-sm">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-xs font-semibold text-slate-300">Live Crop Preview</span>
+                <span className="text-[10px] text-emerald-400 font-mono">
+                  {pixelY1 - pixelY0}px height
+                </span>
+              </div>
+              <div className="flex items-center justify-center overflow-hidden rounded border border-slate-800 bg-slate-900 min-h-[90px]">
+                <canvas ref={previewCanvasRef} className="block max-w-full h-auto rounded" />
+              </div>
+            </div>
+
+            {/* Crop Boundary Metrics */}
+            <div className="rounded-lg border border-slate-700 bg-slate-800/60 p-3 text-xs space-y-1.5">
+              <div className="flex justify-between text-slate-400">
+                <span>Page:</span>
+                <span className="font-semibold text-slate-200">Page {pageNo}</span>
+              </div>
+              <div className="flex justify-between text-slate-400">
+                <span>Vertical (Y):</span>
+                <span className="font-semibold text-slate-200">{pixelY0}px → {pixelY1}px</span>
+              </div>
+              <div className="flex justify-between text-slate-400">
+                <span>Horizontal (X):</span>
+                <span className="font-semibold text-slate-200">{pixelX0}px → {pixelX1}px</span>
+              </div>
+              <div className="flex justify-between text-slate-400">
+                <span>Dimensions:</span>
+                <span className="font-semibold text-emerald-400">
+                  {pixelX1 - pixelX0} × {pixelY1 - pixelY0} px
+                </span>
+              </div>
+            </div>
+
+            {/* Quick Frame Presets */}
+            <div>
+              <p className="mb-2 text-xs font-semibold text-slate-300">Quick Presets</p>
+              <div className="grid grid-cols-2 gap-1.5 text-xs">
+                <button
+                  onClick={() => applyPreset("full")}
+                  className="rounded bg-slate-800 px-2 py-1.5 text-left text-slate-300 hover:bg-slate-700 transition"
+                >
+                  Full Width
+                </button>
+                <button
+                  onClick={() => applyPreset("top13")}
+                  className="rounded bg-slate-800 px-2 py-1.5 text-left text-slate-300 hover:bg-slate-700 transition"
+                >
+                  Top 1/3
+                </button>
+                <button
+                  onClick={() => applyPreset("mid13")}
+                  className="rounded bg-slate-800 px-2 py-1.5 text-left text-slate-300 hover:bg-slate-700 transition"
+                >
+                  Middle 1/3
+                </button>
+                <button
+                  onClick={() => applyPreset("bot13")}
+                  className="rounded bg-slate-800 px-2 py-1.5 text-left text-slate-300 hover:bg-slate-700 transition"
+                >
+                  Bottom 1/3
+                </button>
+                <button
+                  onClick={() => applyPreset("topHalf")}
+                  className="rounded bg-slate-800 px-2 py-1.5 text-left text-slate-300 hover:bg-slate-700 transition"
+                >
+                  Top Half (1/2)
+                </button>
+                <button
+                  onClick={() => applyPreset("botHalf")}
+                  className="rounded bg-slate-800 px-2 py-1.5 text-left text-slate-300 hover:bg-slate-700 transition"
+                >
+                  Bottom Half
+                </button>
+              </div>
+            </div>
+
+            {/* Fine-Tuning Nudges */}
+            <div>
+              <p className="mb-2 text-xs font-semibold text-slate-300">Fine Adjustments</p>
+              <div className="grid grid-cols-2 gap-1.5 text-xs">
+                <button
+                  onClick={() => nudge("up")}
+                  className="flex items-center justify-center gap-1 rounded bg-slate-800 px-2 py-1.5 text-slate-300 hover:bg-slate-700 transition"
+                >
+                  <ChevronUp className="h-3.5 w-3.5" /> Move Up
+                </button>
+                <button
+                  onClick={() => nudge("down")}
+                  className="flex items-center justify-center gap-1 rounded bg-slate-800 px-2 py-1.5 text-slate-300 hover:bg-slate-700 transition"
+                >
+                  <ChevronDown className="h-3.5 w-3.5" /> Move Down
+                </button>
+                <button
+                  onClick={() => nudge("expand")}
+                  className="flex items-center justify-center gap-1 rounded bg-slate-800 px-2 py-1.5 text-slate-300 hover:bg-slate-700 transition"
+                >
+                  <Plus className="h-3.5 w-3.5" /> Expand +
+                </button>
+                <button
+                  onClick={() => nudge("shrink")}
+                  className="flex items-center justify-center gap-1 rounded bg-slate-800 px-2 py-1.5 text-slate-300 hover:bg-slate-700 transition"
+                >
+                  <Minus className="h-3.5 w-3.5" /> Shrink −
+                </button>
+              </div>
+            </div>
+
+            {/* Quick Tips */}
+            <div className="rounded border border-slate-700/60 bg-slate-800/80 p-2.5 text-[11px] text-slate-400 space-y-1">
+              <p>• <b>Click & drag</b> anywhere on paper to draw a new frame.</p>
+              <p>• <b>Drag inside</b> frame to move it up or down.</p>
+              <p>• <b>Drag handles</b> on edges or corners to resize.</p>
+            </div>
+          </div>
+
+          {/* Bottom Action Buttons */}
+          <div className="border-t border-slate-700 pt-3 space-y-2">
+            {m.error && <ErrorBox error={m.error} />}
+            <button
+              disabled={m.isPending || pixelY1 - pixelY0 <= 10}
+              onClick={() => m.mutate()}
+              className="w-full flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-md hover:bg-emerald-500 disabled:opacity-50 disabled:cursor-not-allowed transition"
+            >
+              <Check className="h-4 w-4" />
+              {m.isPending ? "Cropping & re-OCRing…" : "Apply Crop Frame"}
+            </button>
+            <button
+              onClick={onClose}
+              className="w-full rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-300 hover:bg-slate-700 transition"
+            >
+              Cancel
+            </button>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
 }
 
 export function Assignments() {

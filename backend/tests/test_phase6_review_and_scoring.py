@@ -366,25 +366,16 @@ def test_reviewer_resolve_and_validation(
     )
     assert res_neg.status_code == 422
 
-    # 3. Validation: missing comments -> 422
-    res_nocomm = client.post(
-        f"/api/reviews/{review_case.id}/resolve",
-        json={"reviewer_marks": 8.0, "reviewer_comments": ""},
-        headers=reviewer1_headers,
-    )
-    assert res_nocomm.status_code == 422
-
-    # 4. Valid resolution
+    # 3. Valid resolution (comments are optional)
     res_valid = client.post(
         f"/api/reviews/{review_case.id}/resolve",
-        json={"reviewer_marks": 7.5, "reviewer_comments": "Agreed partially with faculty; score moderated to 7.5."},
+        json={"reviewer_marks": 7.5, "reviewer_comments": ""},
         headers=reviewer1_headers,
     )
     assert res_valid.status_code == 200
     data = res_valid.json()
     assert data["status"] == "RESOLVED"
     assert data["reviewer_marks"] == 7.5
-    assert data["reviewer_comments"] == "Agreed partially with faculty; score moderated to 7.5."
     assert data["resolved_at"] is not None
 
     # 5. Invalid transition: resolving an already resolved case -> 409
