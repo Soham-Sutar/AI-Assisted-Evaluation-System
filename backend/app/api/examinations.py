@@ -17,6 +17,8 @@ def _enrich_exam_read(exam: Examination, subj: Subject) -> ExaminationRead:
     q_count = len(exam.questions) if exam.questions else 0
     sheet_count = len(exam.answer_sheets) if exam.answer_sheets else 0
     answer_count = sum(len(s.answers) for s in exam.answer_sheets) if exam.answer_sheets else 0
+    computed_marks = sum(q.max_marks for q in exam.questions) if exam.questions else 0.0
+    display_total_marks = round(computed_marks, 2) if computed_marks > 0 else (exam.total_marks or 0.0)
     return ExaminationRead(
         id=exam.id,
         subject_id=exam.subject_id,
@@ -24,7 +26,7 @@ def _enrich_exam_read(exam: Examination, subj: Subject) -> ExaminationRead:
         academic_year=exam.academic_year,
         semester=exam.semester,
         exam_date=exam.exam_date,
-        total_marks=exam.total_marks,
+        total_marks=display_total_marks,
         status=exam.status,
         created_at=exam.created_at,
         updated_at=exam.updated_at,

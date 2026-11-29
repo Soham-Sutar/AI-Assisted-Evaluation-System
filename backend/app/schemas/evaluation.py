@@ -32,4 +32,8 @@ class EvaluationRead(BaseModel):
     student_name: Optional[str] = None
     ai_status: Optional[str] = None
     ai_marks: Optional[float] = None
+    is_reviewed: bool = False
+    reviewer_marks: Optional[float] = None
+    final_marks: Optional[float] = None
+    review_status: Optional[str] = None
 

@@ -1,13 +1,16 @@
+import io
 import logging
 import os
+import re
 import uuid
+import zipfile
 from pathlib import Path
 from typing import List, Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
-from sqlalchemy import select, and_
+from sqlalchemy import select, and_, func
 
 from app.core.database import get_db
 from app.api.deps import get_current_active_user, require_roles
@@ -80,6 +83,121 @@ def build_answer_read(ans: Answer) -> AnswerRead:
     return helper(ans)
 
 
+def match_student_by_filename(db: Session, filename: str) -> Optional[Student]:
+    """
+    Intelligently match a student by USN / register_number from filename.
+    Supports:
+      - 2022IS001.png -> 2022IS001
+      - 2022is001.pdf -> 2022IS001 (case-insensitive)
+      - 2022IS001_sheet.png -> 2022IS001
+      - USN_2022IS001.jpg -> 2022IS001
+      - 2022IS001 (1).png -> 2022IS001
+    """
+    stem = Path(filename).stem.strip()
+    # 1. Exact case-insensitive match on register_number
+    student = db.scalars(
+        select(Student).where(func.upper(func.trim(Student.register_number)) == stem.upper())
+    ).first()
+    if student:
+        return student
+
+    # 2. Tokenized match (split on non-alphanumeric chars like _, -, space, parentheses)
+    tokens = [t for t in re.split(r'[^A-Za-z0-9]+', stem) if t]
+    for token in tokens:
+        student = db.scalars(
+            select(Student).where(func.upper(func.trim(Student.register_number)) == token.upper())
+        ).first()
+        if student:
+            return student
+
+    # 3. Substring match against enrolled students
+    all_students = db.scalars(select(Student)).all()
+    for s in all_students:
+        reg = (s.register_number or "").strip()
+        if reg and reg.upper() in stem.upper():
+            return s
+
+    return None
+
+
+def _handle_sheet_bytes(
+    db: Session,
+    exam_id: str,
+    filename: str,
+    file_bytes: bytes,
+    ext: str,
+    explicit_student: Optional[Student],
+    auto_process: bool,
+) -> dict:
+    matched_student = explicit_student or match_student_by_filename(db, filename)
+    if matched_student:
+        dup = db.scalars(
+            select(AnswerSheet).where(
+                AnswerSheet.examination_id == exam_id,
+                AnswerSheet.student_id == matched_student.id,
+            )
+        ).first()
+        if dup:
+            return {
+                "filename": filename,
+                "status": "error",
+                "detail": f"Student {matched_student.register_number} already has an answer sheet for this exam",
+                "mapped": True,
+                "register_number": matched_student.register_number,
+                "student_name": matched_student.name,
+            }
+
+    sheet_id = str(uuid.uuid4())
+    orig_path = save_original_file(sheet_id, file_bytes, ext)
+
+    sheet = AnswerSheet(
+        id=sheet_id,
+        examination_id=exam_id,
+        student_id=matched_student.id if matched_student else None,
+        original_filename=filename,
+        original_file_path=orig_path,
+        page_count=1,
+        processing_status=ProcessingStatus.UPLOADED,
+    )
+    db.add(sheet)
+    db.commit()
+    db.refresh(sheet)
+
+    if auto_process and matched_student:
+        try:
+            process_answer_sheet_pipeline(db, sheet.id, file_bytes, ext)
+            return {
+                "filename": filename,
+                "status": "processed",
+                "mapped": True,
+                "register_number": matched_student.register_number,
+                "student_name": matched_student.name,
+                "sheet_id": sheet.id,
+                "detail": "Mapped and segmented successfully",
+            }
+        except Exception as e:
+            logger.error(f"Error processing sheet {sheet.id}: {e}")
+            return {
+                "filename": filename,
+                "status": "uploaded",
+                "mapped": True,
+                "register_number": matched_student.register_number,
+                "student_name": matched_student.name,
+                "sheet_id": sheet.id,
+                "detail": f"Uploaded but segmentation failed: {str(e)}",
+            }
+    else:
+        return {
+            "filename": filename,
+            "status": "uploaded",
+            "mapped": bool(matched_student),
+            "register_number": matched_student.register_number if matched_student else None,
+            "student_name": matched_student.name if matched_student else None,
+            "sheet_id": sheet.id,
+            "detail": "Uploaded (not mapped to student)" if not matched_student else "Uploaded (ready for processing)",
+        }
+
+
 @router.post("/upload")
 async def bulk_upload_sheets(
     exam_id: str = Form(...),
@@ -90,10 +208,19 @@ async def bulk_upload_sheets(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_roles(UserRole.ADMIN, UserRole.FACULTY)),
 ):
-    """Admin / Faculty: Upload multiple answer sheet scans."""
+    """
+    Admin / Faculty: Batch upload student answer sheets.
+    Automatically maps each file's filename (e.g. 2022IS001.png or 2022IS001.pdf)
+    to the student's USN / register_number, saves, and executes OCR/segmentation.
+    Supports individual image/PDF files, folders, and .zip archives.
+    """
     exam = db.get(Examination, exam_id)
     if not exam:
         raise HTTPException(status_code=404, detail="Examination not found")
+
+    explicit_student = None
+    if student_id and student_id.strip():
+        explicit_student = db.get(Student, student_id.strip())
 
     results = []
     for file in files:
@@ -109,69 +236,48 @@ async def bulk_upload_sheets(
             results.append({"filename": filename, "status": "error", "detail": e.detail})
             continue
 
-        # Match student: explicit or filename stem matching register number
-        matched_student = None
-        if student_id:
-            matched_student = db.get(Student, student_id)
-        else:
-            stem = Path(filename).stem.strip().upper()
-            matched_student = db.scalars(select(Student).where(Student.register_number == stem)).first()
-
-        if matched_student:
-            dup = db.scalars(
-                select(AnswerSheet).where(
-                    AnswerSheet.examination_id == exam_id,
-                    AnswerSheet.student_id == matched_student.id,
-                )
-            ).first()
-            if dup:
-                results.append({
-                    "filename": filename,
-                    "status": "error",
-                    "detail": f"Student {matched_student.register_number} already has an answer sheet for this exam",
-                })
-                continue
-
-        sheet_id = str(uuid.uuid4())
-        orig_path = save_original_file(sheet_id, file_bytes, ext)
-
-        sheet = AnswerSheet(
-            id=sheet_id,
-            examination_id=exam_id,
-            student_id=matched_student.id if matched_student else None,
-            original_filename=filename,
-            original_file_path=orig_path,
-            page_count=1,
-            processing_status=ProcessingStatus.UPLOADED,
-        )
-        db.add(sheet)
-        db.commit()
-        db.refresh(sheet)
-
-        if auto_process and matched_student:
+        # If a ZIP archive is uploaded, unpack and process each contained file
+        if ext == ".zip":
             try:
-                process_answer_sheet_pipeline(db, sheet.id, file_bytes, ext)
-                results.append({
-                    "filename": filename,
-                    "status": "processed",
-                    "mapped": True,
-                    "register_number": matched_student.register_number,
-                })
+                with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+                    for zinfo in zf.infolist():
+                        if zinfo.is_dir() or zinfo.filename.startswith("__MACOSX") or Path(zinfo.filename).name.startswith("."):
+                            continue
+                        entry_name = Path(zinfo.filename).name
+                        entry_bytes = zf.read(zinfo)
+                        if not entry_bytes:
+                            continue
+                        try:
+                            entry_ext = validate_file_upload(entry_name, None, len(entry_bytes))
+                        except HTTPException:
+                            continue  # Skip unsupported files inside archive
+
+                        res = _handle_sheet_bytes(
+                            db=db,
+                            exam_id=exam_id,
+                            filename=entry_name,
+                            file_bytes=entry_bytes,
+                            ext=entry_ext,
+                            explicit_student=explicit_student if single_sheet else None,
+                            auto_process=auto_process,
+                        )
+                        results.append(res)
             except Exception as e:
-                logger.error(f"Error processing sheet {sheet.id}: {e}")
-                results.append({
-                    "filename": filename,
-                    "status": "uploaded",
-                    "mapped": True,
-                    "register_number": matched_student.register_number,
-                })
-        else:
-            results.append({
-                "filename": filename,
-                "status": "uploaded",
-                "mapped": bool(matched_student),
-                "register_number": matched_student.register_number if matched_student else None,
-            })
+                logger.error(f"Error extracting zip archive {filename}: {e}")
+                results.append({"filename": filename, "status": "error", "detail": f"Failed to extract zip: {str(e)}"})
+            continue
+
+        # Single file upload
+        res = _handle_sheet_bytes(
+            db=db,
+            exam_id=exam_id,
+            filename=filename,
+            file_bytes=file_bytes,
+            ext=ext,
+            explicit_student=explicit_student,
+            auto_process=auto_process,
+        )
+        results.append(res)
 
     return {"results": results}
 
@@ -451,6 +557,42 @@ def approve_all_segments(
 
     db.commit()
     return {"approved": approved, "skipped": skipped}
+
+
+@router.post("/exam/{exam_id}/approve-all")
+def approve_all_exam_segments(
+    exam_id: str,
+    payload: Optional[ApproveAllPayload] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_roles(UserRole.ADMIN)),
+):
+    """Admin: Bulk approve all segmented answers across all answer sheets for an examination."""
+    exam = db.get(Examination, exam_id)
+    if not exam:
+        raise HTTPException(status_code=404, detail="Examination not found")
+
+    sheets = db.scalars(
+        select(AnswerSheet).where(AnswerSheet.examination_id == exam_id)
+    ).all()
+
+    total_approved = 0
+    total_skipped = 0
+    include_flagged = payload.include_flagged if payload else False
+
+    for sheet in sheets:
+        for a in sheet.answers:
+            if a.status == SegmentationStatus.NEEDS_REVIEW and not include_flagged:
+                total_skipped += 1
+            else:
+                a.status = SegmentationStatus.VERIFIED
+                total_approved += 1
+
+    db.commit()
+    return {
+        "sheets_count": len(sheets),
+        "total_approved": total_approved,
+        "total_skipped": total_skipped,
+    }
 
 
 @router.get("/{sheet_id}/pages", response_model=List[AnswerPageRead])

@@ -10,7 +10,7 @@ from app.models.examination import Examination, ExamStatus
 from app.models.student import Student
 from app.models.question import Question
 from app.models.answer_sheet import AnswerSheet
-from app.models.answer import Answer
+from app.models.answer import Answer, SegmentationStatus
 from app.models.evaluation import Evaluation
 from app.models.review_case import ReviewCase, ReviewStatus
 from app.models.final_score import FinalScore, FinalScoreStatus
@@ -60,19 +60,47 @@ def calculate_student_score(
     ).all()
     maximum_marks = round(sum(q.max_marks for q in questions), 2)
 
-    sheet = db.scalars(
+    # 1. Fetch all answer sheets for this student in this examination
+    student_sheets = db.scalars(
         select(AnswerSheet).where(
             AnswerSheet.examination_id == examination_id,
             AnswerSheet.student_id == student_id,
         )
-    ).first()
+    ).all()
+    sheet_ids = [s.id for s in student_sheets]
 
-    answers_by_qid = {}
-    if sheet:
+    # 2. Fetch all answers across all sheets of this student in this exam
+    answers: List[Answer] = []
+    if sheet_ids:
         answers = db.scalars(
-            select(Answer).where(Answer.answer_sheet_id == sheet.id)
+            select(Answer).where(Answer.answer_sheet_id.in_(sheet_ids))
         ).all()
-        answers_by_qid = {a.question_id: a for a in answers}
+
+    def _answer_priority(a: Answer) -> int:
+        score = 0
+        if any(c.status == ReviewStatus.RESOLVED for c in a.review_cases):
+            score += 100
+        if any(e.marks_awarded is not None for e in a.evaluations):
+            score += 50
+        if a.assignments:
+            score += 20
+        if a.status == SegmentationStatus.VERIFIED:
+            score += 10
+        return score
+
+    answers_by_qid: Dict[str, Answer] = {}
+    answers_by_qnum: Dict[int, Answer] = {}
+    for a in answers:
+        qid = a.question_id
+        qnum = a.question.question_number if a.question else None
+        if qid:
+            existing = answers_by_qid.get(qid)
+            if not existing or _answer_priority(a) > _answer_priority(existing):
+                answers_by_qid[qid] = a
+        if qnum is not None:
+            existing = answers_by_qnum.get(qnum)
+            if not existing or _answer_priority(a) > _answer_priority(existing):
+                answers_by_qnum[qnum] = a
 
     breakdown: List[Dict[str, Any]] = []
     has_missing_marks = False
@@ -80,7 +108,7 @@ def calculate_student_score(
     reviewed_count = 0
 
     for q in questions:
-        ans = answers_by_qid.get(q.id)
+        ans = answers_by_qid.get(q.id) or answers_by_qnum.get(q.question_number)
         marks_awarded: Optional[float] = None
         source: Optional[str] = None
         is_reviewed = False
@@ -88,6 +116,7 @@ def calculate_student_score(
         faculty_marks: Optional[float] = None
         reviewer_marks: Optional[float] = None
         ai_marks: Optional[float] = None
+        resolved_case = None
 
         if ans:
             # Check latest AI evaluation marks for reference (never used as final score)
@@ -118,35 +147,60 @@ def calculate_student_score(
             if fac_eval and fac_eval.marks_awarded is not None:
                 faculty_marks = fac_eval.marks_awarded
 
-            # Scoring precedence:
-            # 1. Resolved reviewer marks take precedence
-            if resolved_case:
-                marks_awarded = resolved_case.reviewer_marks
-                reviewer_marks = resolved_case.reviewer_marks
-                source = "REVIEWER"
-                is_reviewed = True
-                reviewed_count += 1
-            # 2. Submitted faculty marks
-            elif faculty_marks is not None:
-                marks_awarded = faculty_marks
-                source = "FACULTY"
-                is_reviewed = False
-            # 3. Missing/unevaluated
-            else:
-                marks_awarded = None
-                source = None
-                is_reviewed = False
-                has_missing_marks = True
+        # Fallback: check if an evaluation exists for this student and question across any answer in this exam
+        if faculty_marks is None:
+            fallback_eval = db.scalars(
+                select(Evaluation)
+                .join(Answer, Answer.id == Evaluation.answer_id)
+                .join(AnswerSheet, AnswerSheet.id == Answer.answer_sheet_id)
+                .where(
+                    AnswerSheet.examination_id == examination_id,
+                    AnswerSheet.student_id == student_id,
+                    (Answer.question_id == q.id)
+                )
+                .order_by(Evaluation.submitted_at.desc())
+            ).first()
 
-            # Persist answer-level final marks if columns exist
-            ans.final_marks = marks_awarded
-            ans.final_marks_source = source
+            if fallback_eval and fallback_eval.marks_awarded is not None:
+                faculty_marks = fallback_eval.marks_awarded
+                if not ans:
+                    ans = fallback_eval.answer
 
+        # Also fallback for resolved case if not yet resolved
+        if ans and not resolved_case:
+            cases = list(ans.review_cases)
+            resolved_case = next(
+                (c for c in cases if c.status == ReviewStatus.RESOLVED and c.reviewer_marks is not None),
+                None,
+            )
+            if any(c.status in [ReviewStatus.OPEN, ReviewStatus.ASSIGNED, ReviewStatus.ESCALATED] for c in cases):
+                review_pending = True
+                has_pending_review = True
+
+        # Scoring precedence:
+        # 1. Resolved reviewer marks take precedence
+        if resolved_case:
+            marks_awarded = resolved_case.reviewer_marks
+            reviewer_marks = resolved_case.reviewer_marks
+            source = "REVIEWER"
+            is_reviewed = True
+            reviewed_count += 1
+        # 2. Submitted faculty marks
+        elif faculty_marks is not None:
+            marks_awarded = faculty_marks
+            source = "FACULTY"
+            is_reviewed = False
+        # 3. Missing/unevaluated
         else:
-            # Answer does not exist for this question
             marks_awarded = None
             source = None
+            is_reviewed = False
             has_missing_marks = True
+
+        # Persist answer-level final marks if answer exists
+        if ans:
+            ans.final_marks = marks_awarded
+            ans.final_marks_source = source
 
         breakdown.append({
             "question_id": q.id,
@@ -154,6 +208,7 @@ def calculate_student_score(
             "question_text": q.question_text,
             "max_marks": q.max_marks,
             "answer_id": ans.id if ans else None,
+            "marks": marks_awarded,
             "marks_awarded": marks_awarded,
             "source": source,
             "is_reviewed": is_reviewed,
@@ -164,7 +219,7 @@ def calculate_student_score(
         })
 
     # Status determination:
-    if has_missing_marks or not sheet:
+    if has_missing_marks or not student_sheets:
         score_status = FinalScoreStatus.INCOMPLETE
     elif has_pending_review:
         score_status = FinalScoreStatus.PENDING_REVIEW
@@ -226,15 +281,28 @@ def calculate_examination_scores(
         raise ValueError(f"Examination with ID '{examination_id}' not found")
 
     sheets = db.scalars(
-        select(AnswerSheet).where(AnswerSheet.examination_id == examination_id)
+        select(AnswerSheet).where(
+            AnswerSheet.examination_id == examination_id,
+            AnswerSheet.student_id.isnot(None),
+        )
     ).all()
 
+    student_ids = list({s.student_id for s in sheets if s.student_id})
+
+    # Also include any student who already has a FinalScore record
+    existing_fs_students = db.scalars(
+        select(FinalScore.student_id).where(FinalScore.examination_id == examination_id)
+    ).all()
+    for sid in existing_fs_students:
+        if sid not in student_ids:
+            student_ids.append(sid)
+
     final_scores: List[FinalScore] = []
-    for sheet in sheets:
+    for st_id in student_ids:
         fs, _ = calculate_student_score(
             db,
             examination_id=examination_id,
-            student_id=sheet.student_id,
+            student_id=st_id,
             auto_commit=False,
         )
         final_scores.append(fs)
@@ -354,6 +422,24 @@ def get_examination_results_response(
         for q in exam_questions
     ]
 
+    # Ensure every student who has answer sheets in this exam has their FinalScore calculated/refreshed
+    sheets = db.scalars(
+        select(AnswerSheet).where(
+            AnswerSheet.examination_id == examination_id,
+            AnswerSheet.student_id.isnot(None),
+        )
+    ).all()
+    student_ids = list({s.student_id for s in sheets if s.student_id})
+    if student_ids:
+        for st_id in student_ids:
+            calculate_student_score(
+                db,
+                examination_id=examination_id,
+                student_id=st_id,
+                auto_commit=False,
+            )
+        db.commit()
+
     # Query FinalScore records
     stmt = (
         select(FinalScore)
@@ -432,6 +518,9 @@ def export_examination_results_csv(
     exam = db.get(Examination, examination_id)
     if not exam:
         raise ValueError(f"Examination with ID '{examination_id}' not found")
+
+    # Ensure all scores are calculated and up to date
+    calculate_examination_scores(db, examination_id=examination_id)
 
     questions = db.scalars(
         select(Question)

@@ -12,6 +12,7 @@ from app.models.evaluation import Evaluation
 from app.models.answer import Answer
 from app.models.question import Question
 from app.models.ai_evaluation import AIEvaluation, AIEvaluationStatus
+from app.models.review_case import ReviewCase, ReviewStatus
 from app.schemas.evaluation import EvaluationCreate, EvaluationRead
 
 logger = logging.getLogger("evalai.api.evaluations")
@@ -31,6 +32,25 @@ def _enrich_evaluation(evaluation: Evaluation) -> EvaluationRead:
     if answer and answer.ai_evaluations:
         latest_ai = answer.ai_evaluations[0]
 
+    reviewer_marks = None
+    review_status = None
+    is_reviewed = False
+    if answer and answer.review_cases:
+        for rc in answer.review_cases:
+            if rc.status == ReviewStatus.RESOLVED and rc.reviewer_marks is not None:
+                reviewer_marks = rc.reviewer_marks
+                is_reviewed = True
+                review_status = "RESOLVED"
+                break
+            elif rc.status in [ReviewStatus.OPEN, ReviewStatus.ASSIGNED, ReviewStatus.ESCALATED]:
+                review_status = rc.status.value
+
+    final_marks = (
+        answer.final_marks
+        if (answer and answer.final_marks is not None)
+        else (reviewer_marks if is_reviewed else evaluation.marks_awarded)
+    )
+
     return EvaluationRead(
         id=evaluation.id,
         answer_id=evaluation.answer_id,
@@ -48,6 +68,10 @@ def _enrich_evaluation(evaluation: Evaluation) -> EvaluationRead:
         student_name=student.name if student else None,
         ai_status=latest_ai.status.value if (latest_ai and hasattr(latest_ai.status, "value")) else (latest_ai.status if latest_ai else None),
         ai_marks=latest_ai.ai_marks if latest_ai else None,
+        is_reviewed=is_reviewed,
+        reviewer_marks=reviewer_marks,
+        final_marks=final_marks,
+        review_status=review_status,
     )
 
 
@@ -128,6 +152,8 @@ def submit_evaluation(
     if existing_evaluation:
         existing_evaluation.marks_awarded = marks_val
         existing_evaluation.comments = payload.comments
+        if payload.submit:
+            existing_evaluation.submitted_at = datetime.now(timezone.utc)
         evaluation = existing_evaluation
     else:
         evaluation = Evaluation(
@@ -161,6 +187,19 @@ def submit_evaluation(
             detect_and_create_review_case(db, answer.id)
         except Exception as e:
             logger.warning(f"Discrepancy check step note: {e}")
+
+        # Recalculate student final score live
+        try:
+            if answer and answer.answer_sheet and answer.answer_sheet.student_id:
+                from app.services.scoring import calculate_student_score
+                calculate_student_score(
+                    db,
+                    examination_id=answer.answer_sheet.examination_id,
+                    student_id=answer.answer_sheet.student_id,
+                    auto_commit=True,
+                )
+        except Exception as e:
+            logger.warning(f"Live student score recalc note: {e}")
 
     logger.info(
         "Evaluation processed: %s (faculty=%s assignment=%s marks=%s/%s submit=%s)",

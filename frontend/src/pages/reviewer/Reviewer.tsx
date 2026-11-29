@@ -19,12 +19,13 @@ export function ReviewQueue({ base }: { base: "/reviewer" | "/admin" }) {
     <Card actions={<><Select aria-label="Status" value={status} onChange={(e) => setStatus(e.target.value)}><option value="">All statuses</option><option>OPEN</option><option>ASSIGNED</option><option>RESOLVED</option><option>ESCALATED</option></Select>
       <Select aria-label="Priority" value={priority} onChange={(e) => setPriority(e.target.value)}><option value="">All priorities</option><option>HIGH</option><option>MEDIUM</option><option>LOW</option></Select></>}>
       {q.isLoading ? <Spinner /> : q.error ? <ErrorBox error={q.error} /> : !q.data?.length ? <Empty title="No review cases" hint="Cases appear when faculty and AI scores differ beyond the configured threshold." /> :
-        <Table head={["Student", "Q", "Faculty", "AI", "Diff", "Priority", "Reason", "Status", "Reviewer", ""]}>{q.data.map((c) => <tr key={c.id}>
+        <Table head={["Student", "Q", "Faculty", "AI", "Diff", "Priority", "Reason", "Status", "Corrected Marks", "Reviewer", ""]}>{q.data.map((c) => <tr key={c.id}>
           <Td>{c.register_number}</Td><Td>Q{c.question_number}</Td><Td>{c.faculty_marks ?? "–"}/{c.max_marks}</Td><Td>{c.ai_marks ?? "n/a"}</Td><Td>{c.discrepancy_value ?? "–"}</Td>
-          <Td><Badge>{c.priority}</Badge></Td><Td className="text-xs">{c.trigger_label}</Td><Td><Badge>{c.status}</Badge></Td>
+          <Td><Badge>{c.priority}</Badge></Td><Td className="text-xs">{c.trigger_label}</Td><Td><Badge tone={c.status === "RESOLVED" ? "green" : c.status === "OPEN" ? "red" : "yellow"}>{c.status}</Badge></Td>
+          <Td>{c.status === "RESOLVED" && c.reviewer_marks != null ? <span className="rounded bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 border border-emerald-200">{c.reviewer_marks} / {c.max_marks}</span> : <span className="text-slate-400">—</span>}</Td>
           <Td>{user?.role === "ADMIN" && c.status !== "RESOLVED" ? <select aria-label="Assign reviewer" className="rounded border px-1 py-0.5 text-xs" value={c.reviewer_id || ""} onChange={(e) => e.target.value && assign.mutate({ id: c.id, reviewer_id: e.target.value })}>
             <option value="">Unassigned</option>{reviewers.data?.map((r) => <option key={r.id} value={r.id}>{r.full_name}</option>)}</select> : (c.reviewer_name || "–")}</Td>
-          <Td><Link className="text-brand-600" to={`${base}/review/${c.id}`}>Open</Link></Td></tr>)}</Table>}
+          <Td><Link className="text-brand-600 font-medium" to={`${base}/review/${c.id}`}>Open →</Link></Td></tr>)}</Table>}
       {assign.error && <div className="mt-3"><ErrorBox error={assign.error} /></div>}
     </Card></div>;
 }

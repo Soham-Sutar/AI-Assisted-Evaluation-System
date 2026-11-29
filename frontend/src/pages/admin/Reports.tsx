@@ -11,9 +11,11 @@ export function Evaluations() {
   return <div><PageTitle title="Evaluation history" sub="Every submitted faculty evaluation, with the independent AI reference alongside." />
     <Card actions={<div className="w-64"><ExamPicker value={examId} onChange={setExamId} /></div>}>
       {q.isLoading ? <Spinner /> : q.error ? <ErrorBox error={q.error} /> : !q.data?.length ? <Empty title="No submitted evaluations yet" /> :
-        <Table head={["Submitted", "Student", "Q", "Faculty", "Marks", "AI reference", "Comments"]}>{q.data.map((e) => <tr key={e.id}>
-          <Td>{e.submitted_at && new Date(e.submitted_at).toLocaleString()}</Td><Td>{e.register_number}</Td><Td>Q{e.question_number}</Td><Td>{e.faculty_name}</Td><Td>{e.marks_awarded}/{e.max_marks}</Td>
-          <Td>{e.ai_status === "COMPLETED" ? e.ai_marks : e.ai_status ? <Badge tone="yellow">{e.ai_status}</Badge> : "pending"}</Td><Td className="max-w-xs truncate text-xs">{e.comments}</Td></tr>)}</Table>}</Card></div>;
+        <Table head={["Submitted", "Student", "Q", "Faculty", "Faculty Marks", "AI Reference", "Corrected / Final", "Comments"]}>{q.data.map((e) => <tr key={e.id}>
+          <Td>{e.submitted_at && new Date(e.submitted_at).toLocaleString()}</Td><Td>{e.register_number}</Td><Td>Q{e.question_number}</Td><Td>{e.faculty_name}</Td><Td>{e.marks_awarded} / {e.max_marks}</Td>
+          <Td>{e.ai_status === "COMPLETED" ? e.ai_marks : e.ai_status ? <Badge tone="yellow">{e.ai_status}</Badge> : "pending"}</Td>
+          <Td>{e.is_reviewed ? <span className="rounded border border-violet-200 bg-violet-50 px-2 py-0.5 font-semibold text-violet-700">{e.reviewer_marks} / {e.max_marks} (Reviewed)</span> : e.review_status ? <Badge tone="yellow">{e.review_status}</Badge> : <span className="text-slate-400">—</span>}</Td>
+          <Td className="max-w-xs truncate text-xs">{e.comments}</Td></tr>)}</Table>}</Card></div>;
 }
 
 export function Results() {
@@ -27,7 +29,15 @@ export function Results() {
       {!examId ? <Empty title="Select an examination" /> : q.isLoading ? <Spinner /> : q.error ? <ErrorBox error={q.error} /> : !q.data.results.length ? <Empty title="No results yet" hint="Results appear once answer sheets exist." /> :
         <Table head={["Register no.", "Student", ...q.data.questions.map((x: any) => `Q${x.question_number} /${x.max_marks}`), "Total", "Max", "%", "Status"]}>{q.data.results.map((r: any) => <tr key={r.student_id}>
           <Td className="font-mono">{r.register_number}</Td><Td>{r.name}</Td>
-          {r.questions.map((x: any) => <Td key={x.question_number}>{x.marks ?? "–"}{x.source === "REVIEWER" && <span title={`Reviewed (faculty gave ${x.faculty_marks})`} className="ml-1 text-xs text-violet-600">R</span>}{x.review_pending && <span title="Review pending" className="ml-1 text-xs text-amber-600">⏳</span>}</Td>)}
+          {q.data.questions.map((eq: any) => {
+            const x = r.questions?.find((item: any) => item.question_number === eq.question_number || item.question_id === eq.id);
+            const markVal = x && (x.marks != null ? x.marks : x.marks_awarded);
+            return <Td key={eq.question_number}>
+              <span className={x?.source === "REVIEWER" ? "font-semibold text-violet-700" : ""}>{markVal != null ? markVal : "–"}</span>
+              {x?.source === "REVIEWER" && <span title={`Corrected by reviewer: ${markVal} (faculty gave ${x.faculty_marks ?? "–"})`} className="ml-1 rounded bg-violet-100 px-1 py-0.5 text-xs font-bold text-violet-700">R</span>}
+              {x?.review_pending && <span title="Review pending" className="ml-1 text-xs text-amber-600">⏳</span>}
+            </Td>;
+          })}
           <Td className="font-semibold">{r.total_marks}</Td><Td>{r.maximum_marks}</Td><Td>{r.percentage}</Td><Td><Badge>{r.status}</Badge></Td></tr>)}</Table>}
       {(calc.error || exp.error) && <div className="mt-3"><ErrorBox error={calc.error || exp.error} /></div>}
       {calc.isSuccess && <p className="mt-3 text-sm text-emerald-700">Final scores saved to the database.</p>}</Card></div>;

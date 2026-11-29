@@ -13,6 +13,16 @@ from app.schemas.question import QuestionCreate, QuestionUpdate, QuestionRead
 router = APIRouter(tags=["Questions"])
 
 
+def _sync_exam_total_marks(db: Session, exam_id: str) -> None:
+    exam = db.get(Examination, exam_id)
+    if exam:
+        stmt = select(Question).where(Question.examination_id == exam_id)
+        questions = db.scalars(stmt).all()
+        q_sum = sum(q.max_marks for q in questions)
+        exam.total_marks = round(q_sum, 2)
+        db.commit()
+
+
 @router.post("", response_model=QuestionRead, status_code=status.HTTP_201_CREATED)
 @router.post("/", response_model=QuestionRead, status_code=status.HTTP_201_CREATED, include_in_schema=False)
 def create_question(
@@ -51,6 +61,7 @@ def create_question(
     db.add(question)
     db.commit()
     db.refresh(question)
+    _sync_exam_total_marks(db, examination_id)
     return question
 
 
@@ -143,6 +154,7 @@ def update_question(
 
     db.commit()
     db.refresh(question)
+    _sync_exam_total_marks(db, examination_id)
     return question
 
 
@@ -166,6 +178,7 @@ def delete_question(
         )
     db.delete(question)
     db.commit()
+    _sync_exam_total_marks(db, examination_id)
     return None
 
 
@@ -217,6 +230,7 @@ def update_question_direct(
 
     db.commit()
     db.refresh(question)
+    _sync_exam_total_marks(db, question.examination_id)
     return question
 
 
@@ -229,7 +243,9 @@ def delete_question_direct(
     question = db.get(Question, question_id)
     if not question:
         raise HTTPException(status_code=404, detail=f"Question with ID '{question_id}' not found")
+    exam_id = question.examination_id
     db.delete(question)
     db.commit()
+    _sync_exam_total_marks(db, exam_id)
     return None
 

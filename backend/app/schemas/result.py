@@ -12,6 +12,7 @@ class QuestionScoreBreakdown(BaseModel):
     question_text: Optional[str] = None
     max_marks: float
     answer_id: Optional[str] = None
+    marks: Optional[float] = None
     marks_awarded: Optional[float] = None
     source: Optional[str] = None  # "REVIEWER" | "FACULTY" | None
     is_reviewed: bool = False

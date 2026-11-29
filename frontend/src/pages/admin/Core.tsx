@@ -24,7 +24,14 @@ export function AdminDashboard() {
     <div className="mt-6 grid gap-3 text-sm md:grid-cols-3">{[["/admin/answersheets", "Upload answer sheets"], ["/admin/segmentation", "Review segmentation"], ["/admin/assignments", "Assign to faculty"]].map(([to, l]) => <Link key={to} to={to} className="rounded-lg border bg-white p-4 text-brand-600 shadow-sm hover:bg-brand-50">{l} →</Link>)}</div></div>;
 }
 
-const examSchema = z.object({ name: z.string().min(2, "Name is required"), academic_year: z.string().min(4, "e.g. 2026-27"), semester: z.string().min(1, "Required"), subject_id: z.string().min(1, "Choose a subject"), exam_date: z.string().optional() });
+const examSchema = z.object({
+  name: z.string().min(2, "Name is required"),
+  academic_year: z.string().min(4, "e.g. 2026-27"),
+  semester: z.string().min(1, "Required"),
+  subject_id: z.string().min(1, "Choose a subject"),
+  total_marks: z.union([z.string(), z.number()]).optional(),
+  exam_date: z.string().optional()
+});
 
 export function Exams() {
   const qc = useQueryClient();
@@ -33,16 +40,28 @@ export function Exams() {
   const exams = useQuery({ queryKey: ["exams"], queryFn: () => api<any[]>("/api/exams") });
   const subjects = useQuery({ queryKey: ["subjects"], queryFn: () => api<any[]>("/api/subjects") });
   const { register, handleSubmit, reset, formState: { errors } } = useForm<z.infer<typeof examSchema>>({ resolver: zodResolver(examSchema) });
-  const create = useMutation({ mutationFn: (v: any) => api("/api/exams", { body: { ...v, exam_date: v.exam_date || null } }), onSuccess: () => { setOpen(false); reset(); qc.invalidateQueries({ queryKey: ["exams"] }); } });
+  const create = useMutation({
+    mutationFn: (v: any) => api("/api/exams", {
+      body: {
+        ...v,
+        total_marks: v.total_marks ? Number(v.total_marks) : 0.0,
+        exam_date: v.exam_date || null
+      }
+    }),
+    onSuccess: () => { setOpen(false); reset(); qc.invalidateQueries({ queryKey: ["exams"] }); }
+  });
   return <div><PageTitle title="Examinations" actions={<><Button variant="secondary" onClick={() => setSubjOpen(true)}>New subject</Button><Button onClick={() => setOpen(true)}>New examination</Button></>} />
     <Card>{exams.isLoading ? <Spinner /> : exams.error ? <ErrorBox error={exams.error} /> : !exams.data?.length ? <Empty title="No examinations" hint="Create a subject, then an examination." /> :
       <Table head={["Name", "Subject", "Year / Sem", "Questions", "Total marks", "Status", ""]}>{exams.data.map((e) => <tr key={e.id}><Td className="font-medium">{e.name}</Td><Td>{e.subject_name}</Td><Td>{e.academic_year} / {e.semester}</Td>
-        <Td>{e.question_count}</Td><Td>{e.total_marks}</Td><Td><Badge>{e.status}</Badge></Td><Td><Link className="text-brand-600" to={`/admin/exams/${e.id}`}>Open</Link></Td></tr>)}</Table>}</Card>
+        <Td>{e.question_count}</Td><Td>{e.total_marks ?? 0}</Td><Td><Badge>{e.status}</Badge></Td><Td><Link className="text-brand-600" to={`/admin/exams/${e.id}`}>Open</Link></Td></tr>)}</Table>}</Card>
     {open && <Modal title="New examination" onClose={() => setOpen(false)}><form className="space-y-3" onSubmit={handleSubmit((v) => create.mutate(v))}>
       <Field label="Name" error={errors.name?.message}><Input {...register("name")} /></Field>
       <div className="grid grid-cols-2 gap-3"><Field label="Academic year" error={errors.academic_year?.message}><Input placeholder="2026-27" {...register("academic_year")} /></Field><Field label="Semester" error={errors.semester?.message}><Input {...register("semester")} /></Field></div>
       <Field label="Subject" error={errors.subject_id?.message}><Select {...register("subject_id")}><option value="">Select…</option>{subjects.data?.map((s) => <option key={s.id} value={s.id}>{s.name} ({s.code})</option>)}</Select></Field>
-      <Field label="Exam date"><Input type="date" {...register("exam_date")} /></Field>
+      <div className="grid grid-cols-2 gap-3">
+        <Field label="Total marks" error={errors.total_marks?.message}><Input type="number" step="1" placeholder="e.g. 100" {...register("total_marks")} /></Field>
+        <Field label="Exam date"><Input type="date" {...register("exam_date")} /></Field>
+      </div>
       {create.error && <ErrorBox error={create.error} />}<div className="flex justify-end gap-2"><Button type="button" variant="secondary" onClick={() => setOpen(false)}>Cancel</Button><Button type="submit" disabled={create.isPending}>Create</Button></div></form></Modal>}
     {subjOpen && <SubjectModal onClose={() => setSubjOpen(false)} />}</div>;
 }
@@ -68,8 +87,10 @@ export function ExamDetail() {
   if (exam.isLoading) return <Spinner />;
   if (exam.error) return <ErrorBox error={exam.error} />;
   const e = exam.data;
+  const qMarksSum = qs.data?.reduce((sum, q) => sum + (Number(q.max_marks) || 0), 0) ?? 0;
+  const displayTotalMarks = qMarksSum > 0 ? qMarksSum : (e.total_marks ?? 0);
   return <div><PageTitle title={e.name} sub={`${e.subject_name} · ${e.academic_year} · Semester ${e.semester}`} actions={<><Badge>{e.status}</Badge>{e.status === "DRAFT" && <Button variant="secondary" onClick={() => status.mutate("READY")}>Mark ready</Button>}</>} />
-    <div className="mb-5 grid grid-cols-2 gap-4 md:grid-cols-4"><Stat label="Questions" value={e.question_count} /><Stat label="Total marks" value={e.total_marks} /><Stat label="Answer sheets" value={e.sheet_count} /><Stat label="Segmented answers" value={e.answer_count} /></div>
+    <div className="mb-5 grid grid-cols-2 gap-4 md:grid-cols-4"><Stat label="Questions" value={e.question_count} /><Stat label="Total marks" value={displayTotalMarks} /><Stat label="Answer sheets" value={e.sheet_count} /><Stat label="Segmented answers" value={e.answer_count} /></div>
     <Card title="Questions, model answers & rubrics" actions={<Button onClick={() => setEditing({})}>Add question</Button>}>
       {qs.isLoading ? <Spinner /> : qs.error ? <ErrorBox error={qs.error} /> : !qs.data?.length ? <Empty title="No questions" hint="Add questions with maximum marks and a model answer." /> :
         <div className="space-y-3">{qs.data.map((q) => <div key={q.id} className="rounded-lg border p-3"><div className="flex items-start justify-between gap-3"><div><p className="font-medium">Q{q.question_number}. {q.question_text} <span className="text-slate-500">({q.max_marks} marks)</span></p>
