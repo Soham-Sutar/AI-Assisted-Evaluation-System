@@ -19,18 +19,10 @@ dist/
 .idea/
 
 # Runtime storage
-storage/original/
-storage/processed/
-storage/segmented/
-storage/model_answers/
-storage/exports/
-storage/debug/
-
+storage/
+/storage/
 
 # Test/cache
 .pytest_cache/
 .coverage
 htmlcov/
-
-# Uploaded answer sheets and generated processing artifacts
-/storage/answer_sheets/
