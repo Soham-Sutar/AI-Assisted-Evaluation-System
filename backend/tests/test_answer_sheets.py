@@ -499,3 +499,72 @@ def test_delete_answer_sheet_admin_only(
     # Confirm 404 after deletion
     get_res = client.get(f"/api/answer-sheets/{sheet_id}", headers=admin_auth_headers)
     assert get_res.status_code == 404
+
+
+def test_update_answer_segmentation_endpoint(
+    client: TestClient,
+    admin_auth_headers: dict,
+    academic_setup: dict,
+):
+    exam = academic_setup["examination"]
+    student = academic_setup["students"][0]
+    img_bytes = generate_synthetic_answer_sheet_png()
+
+    upload_res = client.post(
+        "/api/answer-sheets/",
+        data={"examination_id": exam.id, "student_id": student.id},
+        files={"file": ("sheet.png", img_bytes, "image/png")},
+        headers=admin_auth_headers,
+    )
+    assert upload_res.status_code == 201
+    sheet_data = upload_res.json()
+    answer_id = sheet_data["answers"][0]["id"]
+
+    # Call PUT /api/answers/{answer_id}/segmentation
+    crop_payload = {
+        "regions": [
+            {
+                "page_number": 1,
+                "y_start": 50,
+                "y_end": 200,
+                "x_start": 10,
+                "x_end": 500,
+            }
+        ],
+        "ocr_text": "Manual cropped answer text",
+    }
+    res = client.put(
+        f"/api/answers/{answer_id}/segmentation",
+        json=crop_payload,
+        headers=admin_auth_headers,
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["id"] == answer_id
+    assert data["segmentation_status"] == "CORRECTED"
+    assert data["extracted_text"] == "Manual cropped answer text"
+    # Call PUT /api/answers/{answer_id}/segmentation with auto-OCR (no ocr_text passed)
+    answer_id_2 = sheet_data["answers"][1]["id"]
+    crop_payload_2 = {
+        "regions": [
+            {
+                "page_number": 1,
+                "y_start": 300,
+                "y_end": 500,
+                "x_start": 0,
+                "x_end": 600,
+            }
+        ]
+    }
+    res_2 = client.put(
+        f"/api/answers/{answer_id_2}/segmentation",
+        json=crop_payload_2,
+        headers=admin_auth_headers,
+    )
+    assert res_2.status_code == 200
+    data_2 = res_2.json()
+    assert data_2["id"] == answer_id_2
+    assert data_2["segmentation_status"] == "CORRECTED"
+    assert data_2["has_image"] is True
+
+

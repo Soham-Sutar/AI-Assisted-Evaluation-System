@@ -1,6 +1,7 @@
 import os
 import uuid
 import logging
+from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -31,6 +32,7 @@ class OcrTextPayload(BaseModel):
 
 class SegmentationUpdatePayload(BaseModel):
     regions: Optional[List[Dict[str, Any]]] = None
+    ocr_text: Optional[str] = None
 
 
 def build_answer_read(
@@ -160,7 +162,14 @@ def get_answer_image(
     if not safe_path.is_file():
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Crop image file missing from disk")
 
-    return FileResponse(safe_path, headers={"Cache-Control": "private, max-age=300"})
+    return FileResponse(
+        safe_path,
+        headers={
+            "Cache-Control": "no-cache, no-store, must-revalidate",
+            "Pragma": "no-cache",
+            "Expires": "0",
+        },
+    )
 
 
 @router.post("/{answer_id}/approve", response_model=AnswerRead)
@@ -210,8 +219,27 @@ def update_answer_ocr_text(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Answer '{answer_id}' not found")
 
     ans.corrected_text = payload.text.strip()
+    ans.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(ans)
+
+    # If faculty evaluation has already been submitted, re-trigger AI evaluation and discrepancy check
+    try:
+        from app.models.evaluation import Evaluation
+        existing_eval = db.scalars(
+            select(Evaluation).where(
+                Evaluation.answer_id == ans.id,
+                Evaluation.submitted_at.is_not(None),
+            )
+        ).first()
+        if existing_eval:
+            from app.services.ai_evaluator import evaluate_student_answer
+            evaluate_student_answer(db, ans.id, force_reevaluate=True)
+            from app.services.discrepancy import detect_and_create_review_case
+            detect_and_create_review_case(db, ans.id)
+    except Exception as e:
+        logger.warning(f"Re-evaluation after OCR update note: {e}")
+
     return build_answer_read(ans, current_user=current_user, db=db)
 
 
@@ -267,10 +295,12 @@ def update_answer_segmentation(
                                 ans.crop_image_path = crop_path
                                 ans.segmentation_confidence = 1.0
 
-                                # Extract OCR text on the cropped area
+                                # Extract OCR text on the cropped area using app.services.ocr
                                 try:
-                                    from app.cv.ocr import extract_text_and_boxes
-                                    txt, _, conf = extract_text_and_boxes(cropped)
+                                    from app.services.ocr import extract_ocr_data
+                                    ocr_res = extract_ocr_data(cropped)
+                                    txt = (ocr_res.get("text") or "").strip()
+                                    conf = float(ocr_res.get("confidence") or 0.0)
                                     if txt:
                                         ans.ocr_text = txt
                                         ans.ocr_confidence = conf
@@ -279,9 +309,33 @@ def update_answer_segmentation(
                     except Exception as e:
                         logger.error(f"Manual crop processing error: {e}")
 
+    if payload.ocr_text is not None and payload.ocr_text.strip():
+        ans.corrected_text = payload.ocr_text.strip()
+        ans.ocr_text = payload.ocr_text.strip()
+        ans.ocr_confidence = 100.0
+
     ans.status = SegmentationStatus.CORRECTED
+    ans.updated_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(ans)
+
+    # If faculty evaluation has already been submitted, re-trigger AI evaluation and discrepancy check
+    try:
+        from app.models.evaluation import Evaluation
+        existing_eval = db.scalars(
+            select(Evaluation).where(
+                Evaluation.answer_id == ans.id,
+                Evaluation.submitted_at.is_not(None),
+            )
+        ).first()
+        if existing_eval:
+            from app.services.ai_evaluator import evaluate_student_answer
+            evaluate_student_answer(db, ans.id, force_reevaluate=True)
+            from app.services.discrepancy import detect_and_create_review_case
+            detect_and_create_review_case(db, ans.id)
+    except Exception as e:
+        logger.warning(f"Re-evaluation after crop error: {e}")
+
     return build_answer_read(ans, current_user=current_user, db=db)
 
 

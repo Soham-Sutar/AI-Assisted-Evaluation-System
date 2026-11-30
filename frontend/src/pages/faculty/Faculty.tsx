@@ -122,7 +122,10 @@ export function FacultyEvaluate() {
       />
       <div className="grid gap-5 lg:grid-cols-5">
         <Card className="lg:col-span-3" title="Answer">
-          <ImageViewer src={`/api/answers/${answerId}/image`} />
+          <ImageViewer
+            key={`${answerId}-${a?.updated_at || ""}`}
+            src={`/api/answers/${answerId}/image?v=${a?.updated_at ? new Date(a.updated_at).getTime() : ""}`}
+          />
           {a.page_start !== a.page_end && (
             <p className="mt-2 text-xs text-slate-500">This answer continues across pages {a.page_start}–{a.page_end} (shown stacked).</p>
           )}

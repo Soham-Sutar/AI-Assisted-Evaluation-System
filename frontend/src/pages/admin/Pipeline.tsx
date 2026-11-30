@@ -468,17 +468,22 @@ export function Segmentation() {
                       </span>
                     </div>
                     {a.has_image ? (
-                      <ImageViewer src={`/api/answers/${a.id}/image`} height="160px" alt={`Q${a.question_number} crop`} />
+                      <ImageViewer
+                        key={`${a.id}-${a.updated_at || Date.now()}`}
+                        src={`/api/answers/${a.id}/image?v=${a.updated_at ? new Date(a.updated_at).getTime() : Date.now()}`}
+                        height="160px"
+                        alt={`Q${a.question_number} crop`}
+                      />
                     ) : (
                       <p className="rounded bg-red-50 p-3 text-sm text-red-700">{a.meta?.reason || "No crop"} — use manual correction.</p>
                     )}
                     {a.extracted_text && <p className="mt-2 line-clamp-3 text-xs text-slate-600">{a.extracted_text}</p>}
                     <div className="mt-2 flex flex-wrap gap-2">
                       <Button
-                        disabled={!a.has_image || a.segmentation_status === "READY_FOR_EVALUATION" || approve.isPending}
+                        disabled={!a.has_image || a.segmentation_status === "VERIFIED" || approve.isPending}
                         onClick={() => approve.mutate(a.id)}
                       >
-                        Approve
+                        {a.segmentation_status === "VERIFIED" ? "Approved" : "Approve"}
                       </Button>
                       <Button variant="secondary" onClick={() => flag.mutate(a.id)}>Mark for correction</Button>
                       <Button variant="secondary" onClick={() => setManual(a)}>Correct manually</Button>
@@ -533,6 +538,8 @@ function ManualModal({ answer, sheet, onClose, onDone }: { answer: any; sheet: a
     w: 92,
     h: 25,
   });
+
+  const [ocrText, setOcrText] = useState(answer.extracted_text || answer.ocr_text || answer.corrected_text || "");
 
   const [dragState, setDragState] = useState<{
     mode: "move" | "nw" | "ne" | "sw" | "se" | "n" | "s" | "w" | "e" | "draw";
@@ -687,6 +694,7 @@ function ManualModal({ answer, sheet, onClose, onDone }: { answer: any; sheet: a
               x_end: pixelX1,
             },
           ],
+          ocr_text: ocrText.trim() || undefined,
         },
       }),
     onSuccess: onDone,
@@ -1047,6 +1055,23 @@ function ManualModal({ answer, sheet, onClose, onDone }: { answer: any; sheet: a
                   {pixelX1 - pixelX0} × {pixelY1 - pixelY0} px
                 </span>
               </div>
+            </div>
+
+            {/* Extracted Answer Text (Editable) */}
+            <div className="rounded-lg border border-slate-700 bg-slate-800/60 p-3 space-y-1.5">
+              <label className="block text-xs font-semibold text-slate-300">
+                Extracted Text for AI
+              </label>
+              <textarea
+                value={ocrText}
+                onChange={(e) => setOcrText(e.target.value)}
+                placeholder="OCR extracted text (leave empty to auto-extract with OCR on save)..."
+                rows={3}
+                className="w-full rounded border border-slate-700 bg-slate-900 p-2 text-xs text-slate-200 placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+              />
+              <p className="text-[10px] text-slate-400">
+                If left blank, OCR will automatically read from the cropped area.
+              </p>
             </div>
 
             {/* Quick Frame Presets */}

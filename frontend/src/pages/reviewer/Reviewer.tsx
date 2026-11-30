@@ -104,7 +104,12 @@ export function ReviewDetail({ base }: { base: "/reviewer" | "/admin" }) {
     />
     {c.note && <p className="mb-4 rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{c.note}</p>}
     <div className="grid gap-5 lg:grid-cols-5">
-      <Card className="lg:col-span-3" title="Original answer"><ImageViewer src={`/api/answers/${c.answer_id}/image`} /></Card>
+      <Card className="lg:col-span-3" title="Original answer">
+        <ImageViewer
+          key={`${c.answer_id}-${c.updated_at || ""}`}
+          src={`/api/answers/${c.answer_id}/image?v=${c.updated_at ? new Date(c.updated_at).getTime() : ""}`}
+        />
+      </Card>
       <div className="space-y-4 lg:col-span-2">
         <Card title="Scores"><div className="grid grid-cols-3 gap-3 text-center">
           <div><p className="text-xs text-slate-500">Faculty</p><p className="text-xl font-bold">{c.faculty_marks ?? "–"}</p></div>

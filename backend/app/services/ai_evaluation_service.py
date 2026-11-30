@@ -28,7 +28,22 @@ def run_ai_evaluation(db: Session, answer_id: uuid.UUID, actor_id: uuid.UUID | N
     try:
         provider = get_embedding_provider()
         ai.model_name = provider.name
-        text = strip_marker_prefix(answer.extracted_text or "")
+        text = strip_marker_prefix(answer.extracted_text or answer.corrected_text or answer.ocr_text or "")
+        if not text.strip() and answer.crop_image_path:
+            try:
+                from app.services.storage import verify_safe_path
+                from app.services.ocr import extract_ocr_data
+                safe_crop = verify_safe_path(answer.crop_image_path)
+                if safe_crop.is_file():
+                    ocr_res = extract_ocr_data(str(safe_crop))
+                    extracted = (ocr_res.get("text") or "").strip()
+                    if extracted:
+                        answer.ocr_text = extracted
+                        text = strip_marker_prefix(extracted)
+                        db.add(answer)
+                        db.commit()
+            except Exception as e:
+                log.warning("Fallback OCR in run_ai_evaluation failed: %s", e)
         res = evaluate_answer(text, q.model_answer_text or "", q.max_marks, q.rubric_json,
                               ocr_confidence=answer.ocr_confidence, text_human_verified=answer.ocr_corrected,
                               semantic_weight=s.ai_semantic_weight, keypoint_weight=s.ai_keypoint_weight,

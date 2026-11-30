@@ -33,7 +33,7 @@ def evaluate_answer(student_text: str, model_answer: str, max_marks: float, rubr
     provider = provider or get_embedding_provider()
     student = normalize_text(student_text)
     model = normalize_text(model_answer or "")
-    if len(student.split()) < 3:
+    if not student.strip():
         raise InsufficientTextError("Not enough readable text to evaluate (OCR failed, low quality or blank).")
     if not model and not (rubric and rubric.get("points")):
         raise InsufficientTextError("No model answer or rubric configured for this question.")

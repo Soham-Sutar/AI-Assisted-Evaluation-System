@@ -86,8 +86,27 @@ def evaluate_student_answer(
     raw_text = answer.corrected_text or answer.ocr_text or ""
     student_text = strip_marker_prefix(raw_text)
 
+    # If student text is empty, attempt on-the-fly OCR fallback from crop image file
+    if not student_text.strip() and answer.crop_image_path:
+        try:
+            from app.services.storage import verify_safe_path
+            from app.services.ocr import extract_ocr_data
+            safe_crop = verify_safe_path(answer.crop_image_path)
+            if safe_crop.is_file():
+                ocr_res = extract_ocr_data(str(safe_crop))
+                extracted = (ocr_res.get("text") or "").strip()
+                if extracted:
+                    answer.ocr_text = extracted
+                    answer.ocr_confidence = float(ocr_res.get("confidence") or 0.0)
+                    raw_text = extracted
+                    student_text = strip_marker_prefix(raw_text)
+                    db.add(answer)
+                    db.commit()
+        except Exception as e:
+            log.warning("Fallback OCR in evaluate_student_answer failed: %s", e)
+
     # Check for empty / insufficient student text
-    if len(student_text.split()) < 3:
+    if not student_text.strip():
         ai_eval = AIEvaluation(
             answer_id=answer.id,
             status=AIEvaluationStatus.FAILED,
@@ -174,6 +193,11 @@ def evaluate_student_answer(
             explanation_json={"failure": f"Inference failure: {type(exc).__name__}"},
             completed_at=utc_now(),
         )
+
+    if ai_eval.status == AIEvaluationStatus.COMPLETED:
+        for prev in list(answer.ai_evaluations or []):
+            if prev.status == AIEvaluationStatus.FAILED:
+                db.delete(prev)
 
     db.add(ai_eval)
     db.commit()
